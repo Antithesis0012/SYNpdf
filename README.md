@@ -6,10 +6,10 @@ behind an API gateway, with a hand-written rate limiter, load balancer, LRU
 cache and circuit breaker, an async worker queue on Redis Streams, and a
 Flutter client.
 
-> **Current status: backend complete (Phases 1–3).** Gateway, auth, pdf-service,
-> worker queue, migrations, circuit breaker, load balancer, metrics and k6 load
-> tests are done and verified with `docker compose`. Next: the Flutter app.
-> See [Roadmap](#roadmap).
+> **Current status: Phases 1–4 complete.** The backend (gateway, auth,
+> pdf-service, worker queue, migrations, circuit breaker, load balancer,
+> metrics, k6 load tests) runs with `docker compose`. The Flutter app is
+> verified on **Web (Chrome)**. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -98,6 +98,13 @@ docker compose logs --no-log-prefix | grep <X-Request-Id from a response>
 docker compose exec mongo mongosh synpdf --eval 'db.pdfs.find({}, {originalName:1, status:1, pageCount:1})'
 ```
 
+### The app (Flutter Web)
+```bash
+cd flutter_app && flutter pub get
+flutter run -d chrome                     # talks to http://localhost:8080
+```
+Release build, other platforms, server address and tests: **[flutter_app/README.md](flutter_app/README.md)**.
+
 ### Load tests (k6, runs in a container)
 ```bash
 ./loadtest/run.sh login-spike        # or: cache-hit, upload-burst, rate-limit-flood, lb-distribution, breaker-demo, all
@@ -176,7 +183,7 @@ services/auth/    auth-service
 services/pdf/     pdf-service
 worker/           PDF processing worker
 db/               migrate-mongo migrations (schema + indexes)
-flutter_app/      Flutter client (Phase 4)
+flutter_app/      Flutter client (Web verified; Android/iOS/desktop configured)
 loadtest/         k6 scenarios and run.sh
 docs/             architecture, load-test report template and reference results
 scripts/          smoke test, sample PDF generator and fixtures
@@ -187,7 +194,7 @@ scripts/          smoke test, sample PDF generator and fixtures
 - [x] **Phase 1**: gateway (request ID, JWT, Redis token bucket, round-robin load balancing, health, CORS), auth-service, Docker Compose, architecture docs
 - [x] **Phase 2**: migrate-mongo schemas, GridFS uploads and Range streaming, hand-written LRU cache with Redis L2 and cross-replica invalidation, worker ×2 on Redis Streams (retries, XAUTOCLAIM, sweeper), pdf-service ×3, request logs
 - [x] **Phase 3**: circuit breaker, health-checked load balancer (round-robin, least-connections, sticky), gateway retries with backoff and jitter, `/metrics` everywhere, k6 load tests, report template and reference results
-- [ ] **Phase 4**: Flutter app (Android, iOS, Web, Desktop)
+- [x] **Phase 4**: Flutter app: login/register, library with thumbnails and live status, streamed upload, viewer that resumes and syncs the reading position, 401/429/503 handling; verified on Web
 
 ## Team responsibilities
 
