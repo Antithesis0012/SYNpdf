@@ -1,0 +1,104 @@
+# SYNpdf: cloud sync PDF viewer
+# Run:  cp .env.example .env && docker compose up --build
+# Only the gateway is published (http://localhost:8080). Everything else is on
+# the internal network, so clients cannot bypass the gateway's auth/rate limit.
+
+name: synpdf
+
+x-node-healthcheck: &node-healthcheck
+  interval: 5s
+  timeout: 3s
+  retries: 10
+  start_period: 10s
+
+services:
+  gateway:
+    build: ./gateway
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: 8080
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is not set. Run cp .env.example .env}"
+      REDIS_URL: redis://redis:6379
+      AUTH_SERVICE_URL: http://auth-service:4001
+      PDF_SERVICE_URL: http://pdf-service:4002
+      RATE_LIMIT_CAPACITY: ${RATE_LIMIT_CAPACITY:-20}
+      RATE_LIMIT_REFILL_PER_SEC: ${RATE_LIMIT_REFILL_PER_SEC:-10}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      redis: { condition: service_healthy }
+      auth-service: { condition: service_healthy }
+      pdf-service: { condition: service_healthy }
+    healthcheck:
+      <<: *node-healthcheck
+      # Liveness only: the gateway stays "healthy" even if a downstream is down,
+      # so it can keep answering with 503s and report the outage on /health.
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    restart: unless-stopped
+
+  auth-service:
+    build: ./services/auth
+    # 3 replicas behind one DNS name; the gateway load-balances across them.
+    # Stateless (users live in Mongo), so any replica can serve any request.
+    deploy:
+      replicas: 3
+    expose: ["4001"]
+    environment:
+      PORT: 4001
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is not set. Run cp .env.example .env}"
+      JWT_EXPIRES_IN: 1d
+      MONGO_URL: mongodb://mongo:27017
+      MONGO_DB: synpdf
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      mongo: { condition: service_healthy }
+    healthcheck:
+      <<: *node-healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    restart: unless-stopped
+
+  pdf-service:
+    build: ./services/pdf
+    # Phase 1 mock keeps data in memory, so it must stay a single replica.
+    # Phase 2 moves state to Mongo/GridFS and scales this to 3.
+    deploy:
+      replicas: 1
+    expose: ["4002"]
+    environment:
+      PORT: 4002
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    healthcheck:
+      <<: *node-healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    expose: ["27017"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    expose: ["6379"]
+    # allkeys-lru: when memory is full Redis evicts least-recently-used keys,
+    # which is what we want for the L2 cache (Phase 2). See docs/architecture.md
+    # for the trade-off this has for the job stream.
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
