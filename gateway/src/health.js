@@ -50,9 +50,9 @@ function summarise(instances) {
  * HTTP 200 only if everything is fully up, 503 otherwise (body lists each part).
  * MongoDB is reported via the services that use it (their /health has `mongo`).
  *
- * @param {{pools: Record<string, import('./lb/servicePool').ServicePool>, redis, timeoutMs:number}} deps
+ * @param {{pools: Record<string, import('./lb/servicePool').ServicePool>, breakers: Record<string, import('./resilience/circuitBreaker').CircuitBreaker>, redis, timeoutMs:number}} deps
  */
-function healthHandler({ pools, redis, timeoutMs }) {
+function healthHandler({ pools, breakers = {}, redis, timeoutMs }) {
   return async (req, res) => {
     const names = Object.keys(pools);
     const [redisStatus, ...perService] = await Promise.all([
@@ -63,7 +63,7 @@ function healthHandler({ pools, redis, timeoutMs }) {
     ]);
 
     const checks = { gateway: { status: 'up', uptimeSec: Math.round(process.uptime()) } };
-    names.forEach((n, i) => { checks[n] = summarise(perService[i]); });
+    names.forEach((n, i) => { checks[n] = { ...summarise(perService[i]), lbStrategy: pools[n].strategy }; });
     checks.redis = redisStatus;
 
     // Dependencies only the services can see (the gateway has no connection
@@ -90,7 +90,9 @@ function healthHandler({ pools, redis, timeoutMs }) {
       timestamp: new Date().toISOString(),
       requestId: req.requestId,
       checks,
-      circuitBreakers: {}, // filled in by the Phase 3 circuit breaker
+      circuitBreakers: Object.fromEntries(Object.entries(breakers).map(([n, b]) => [n, b.snapshot()])),
+      // The load balancer's own view (active health checks + passive failures).
+      loadBalancer: Object.fromEntries(names.map((n) => [n, pools[n].list().map(({ id, healthy, active, requests }) => ({ id, healthy, active, requests }))])),
     });
   };
 }

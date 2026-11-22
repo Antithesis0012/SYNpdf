@@ -23,22 +23,34 @@ redis.on('error', (err) => logger.warn({ event: 'redis.error', err: err.message 
 const limiter = new TokenBucketLimiter(redis, config.rateLimit);
 const pools = Object.fromEntries(
   Object.entries(config.services).map(([name, url]) => [
-    name, new ServicePool({ name, url, refreshMs: config.lbRefreshMs, logger }),
+    name, new ServicePool({
+      name, url, strategy: config.lbStrategies[name], refreshMs: config.lbRefreshMs,
+      healthIntervalMs: config.lbHealthIntervalMs, logger,
+    }),
   ]),
 );
-for (const pool of Object.values(pools)) pool.start();
+// Workers are not routed to; the pool only finds their replicas for /metrics/all.
+const metricsPools = Object.fromEntries(
+  Object.entries(config.metricsTargets).map(([name, url]) => [
+    name, new ServicePool({ name, url, refreshMs: config.lbRefreshMs, healthIntervalMs: 0, logger }),
+  ]),
+);
+for (const pool of [...Object.values(pools), ...Object.values(metricsPools)]) pool.start();
 
-const app = createApp({ config, logger, redis, limiter, pools });
+const app = createApp({ config, logger, redis, limiter, pools, metricsPools });
 
 const server = app.listen(config.port, () => {
-  logger.info({ event: 'startup', port: config.port, services: config.services, rateLimit: config.rateLimit }, 'gateway listening');
+  logger.info({
+    event: 'startup', port: config.port, services: config.services, lbStrategies: config.lbStrategies,
+    rateLimit: config.rateLimit, breaker: config.breaker, retry: config.retry,
+  }, 'gateway listening');
 });
 // Uploads of up to 50 MB on slow links must not be cut off by Node's default.
 server.requestTimeout = 10 * 60 * 1000;
 
 function shutdown(signal) {
   logger.info({ event: 'shutdown', signal }, 'shutting down');
-  for (const pool of Object.values(pools)) pool.stop();
+  for (const pool of [...Object.values(pools), ...Object.values(metricsPools)]) pool.stop();
   server.close(() => {
     redis.quit().finally(() => process.exit(0));
   });

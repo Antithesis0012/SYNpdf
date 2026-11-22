@@ -33,6 +33,31 @@ function loadConfig() {
       'pdf-service': process.env.PDF_SERVICE_URL || 'http://localhost:4002',
     },
 
+    // Not routed, only scraped for /metrics/all (workers have no public API).
+    metricsTargets: {
+      worker: process.env.WORKER_URL || 'http://localhost:4003',
+    },
+
+    // Load-balancing strategy per service: round-robin | least-connections | sticky
+    lbStrategies: {
+      'auth-service': process.env.LB_STRATEGY_AUTH || 'round-robin',
+      'pdf-service': process.env.LB_STRATEGY_PDF || 'sticky',
+    },
+    lbHealthIntervalMs: int('LB_HEALTH_INTERVAL_MS', 2000),
+
+    breaker: {
+      failureThreshold: int('BREAKER_FAILURE_THRESHOLD', 5),
+      windowMs: int('BREAKER_WINDOW_MS', 10000),
+      cooldownMs: int('BREAKER_COOLDOWN_MS', 10000),
+      halfOpenMaxCalls: int('BREAKER_HALF_OPEN_MAX_CALLS', 1),
+    },
+
+    // Retries of idempotent (GET/HEAD) requests on another replica.
+    retry: {
+      maxRetries: int('PROXY_MAX_RETRIES', 2),
+      baseMs: int('PROXY_RETRY_BASE_MS', 50),
+    },
+
     proxyTimeoutMs: int('PROXY_TIMEOUT_MS', 30000),
     healthTimeoutMs: int('HEALTH_TIMEOUT_MS', 1500),
     // How often to re-read the list of replicas from Docker DNS.

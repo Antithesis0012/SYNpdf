@@ -189,12 +189,17 @@ describe('gateway', () => {
     assert.deepEqual(body.checks.worker, { status: 'up', active: 2, backlog: 0, pending: 0 });
   });
 
-  test('returns 502 and degraded health when a service is down', async () => {
+  test('returns 503 and degraded health when a service is down', async () => {
     await new Promise((r) => pdf.close(r));
     pdf.closeAllConnections?.();
+    // POST is not retried: the connection error comes straight back as 502.
+    const post = await fetch(`${gatewayUrl}/pdfs`, { method: 'POST', headers: { authorization: `Bearer ${token()}` } });
+    assert.equal(post.status, 502);
+    assert.equal((await post.json()).error.code, 'UPSTREAM_UNAVAILABLE');
+    // The failed connection took the only replica out of rotation: 503.
     const r = await fetch(`${gatewayUrl}/pdfs`, { headers: { authorization: `Bearer ${token()}` } });
-    assert.equal(r.status, 502);
-    assert.equal((await r.json()).error.code, 'UPSTREAM_UNAVAILABLE');
+    assert.equal(r.status, 503);
+    assert.equal((await r.json()).error.code, 'SERVICE_UNAVAILABLE');
     const h = await fetch(`${gatewayUrl}/health`);
     assert.equal(h.status, 503);
     assert.equal((await h.json()).checks['pdf-service'].status, 'down');
