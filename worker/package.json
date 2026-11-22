@@ -1,0 +1,19 @@
+{
+  "name": "synpdf-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Consumes the pdf-jobs Redis Stream: page count, page-1 thumbnail, text preview",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ioredis": "^6.0.0",
+    "mongodb": "^7.9.1",
+    "pino": "^10.4.0"
+  }
+}

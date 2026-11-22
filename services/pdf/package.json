@@ -1,0 +1,21 @@
+{
+  "name": "synpdf-pdf-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PDF upload/list/stream/progress. Phase 1: in-memory mock with the final API shape.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "express": "^5.3.0",
+    "ioredis": "^6.0.0",
+    "mongodb": "^7.9.1",
+    "pino": "^10.4.0"
+  }
+}
