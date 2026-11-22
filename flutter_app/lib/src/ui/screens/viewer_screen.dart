@@ -145,6 +145,8 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen> {
         sourceName: 'synpdf-${widget.pdf.id}',
         initialPageNumber: start,
         params: PdfViewerParams(
+          // pdfrx defaults to plain grey; follow the theme so dark mode isn't a grey slab.
+          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
           onViewerReady: (document, _) {
             if (mounted) setState(() => _pageCount = document.pages.length);
           },

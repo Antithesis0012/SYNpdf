@@ -25,22 +25,32 @@ class _SynPdfAppState extends ConsumerState<SynPdfApp> {
       }
     });
 
-    ThemeData theme(Brightness b) => ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF3F51B5), brightness: b),
-          useMaterial3: true,
-          inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder()),
-        );
-
     return MaterialApp(
       title: 'SYNpdf',
       debugShowCheckedModeBanner: false,
-      theme: theme(Brightness.light),
-      darkTheme: theme(Brightness.dark),
+      theme: buildTheme(Brightness.light),
+      darkTheme: buildTheme(Brightness.dark),
+      themeMode: ref.watch(themeModeProvider),
       navigatorKey: _navigatorKey,
       scaffoldMessengerKey: ref.watch(messengerProvider).key,
       home: const AuthGate(),
     );
   }
+}
+
+/// One seed color, two generated palettes: every widget takes its colors from
+/// the ColorScheme, so light and dark stay consistent (and contrast-checked by
+/// Material) without per-screen dark-mode code.
+ThemeData buildTheme(Brightness brightness) {
+  final scheme = ColorScheme.fromSeed(seedColor: const Color(0xFF3F51B5), brightness: brightness);
+  return ThemeData(
+    colorScheme: scheme,
+    useMaterial3: true,
+    scaffoldBackgroundColor: scheme.surface,
+    inputDecorationTheme: const InputDecorationTheme(border: OutlineInputBorder()),
+    snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    appBarTheme: AppBarTheme(backgroundColor: scheme.surface, surfaceTintColor: scheme.surfaceTint),
+  );
 }
 
 /// Splash while reading the saved session, then login or the library.

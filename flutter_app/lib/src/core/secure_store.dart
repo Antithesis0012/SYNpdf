@@ -38,4 +38,5 @@ abstract final class StoreKeys {
   static const token = 'auth_token';
   static const user = 'auth_user';
   static const baseUrl = 'api_base_url';
+  static const themeMode = 'theme_mode';
 }

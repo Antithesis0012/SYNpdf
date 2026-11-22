@@ -14,10 +14,12 @@ Future<void> main() async {
   // Restore a server address saved in Settings before the first request.
   final store = SecureStore();
   String? savedUrl;
+  String? savedTheme;
   try {
     savedUrl = await store.read(StoreKeys.baseUrl);
+    savedTheme = await store.read(StoreKeys.themeMode);
   } catch (_) {
-    savedUrl = null; // unreadable storage: fall back to the default
+    // unreadable storage: fall back to the defaults
   }
 
   runApp(ProviderScope(
@@ -27,6 +29,7 @@ Future<void> main() async {
     overrides: [
       storeProvider.overrideWithValue(store),
       initialBaseUrlProvider.overrideWithValue(savedUrl ?? defaultBaseUrl()),
+      initialThemeModeProvider.overrideWithValue(ThemeModeController.parse(savedTheme)),
     ],
     child: const SynPdfApp(),
   ));

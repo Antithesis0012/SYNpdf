@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../config/api_config.dart';
@@ -47,6 +48,28 @@ class BaseUrlController extends Notifier<String> {
 /// Replaces dio's network transport. Null in the app; tests use it to answer
 /// requests without a server while keeping the real interceptor in the loop.
 final httpAdapterProvider = Provider<HttpClientAdapter?>((ref) => null);
+
+// Appearance
+
+/// Theme saved in a previous run (loaded in main() before runApp, so the first
+/// frame already has the right colors, with no light-to-dark flash).
+final initialThemeModeProvider = Provider<ThemeMode>((ref) => ThemeMode.system);
+
+/// System / light / dark, chosen in Settings or on the login screen; saved per device.
+final themeModeProvider = NotifierProvider<ThemeModeController, ThemeMode>(ThemeModeController.new);
+
+class ThemeModeController extends Notifier<ThemeMode> {
+  @override
+  ThemeMode build() => ref.watch(initialThemeModeProvider);
+
+  Future<void> set(ThemeMode mode) async {
+    state = mode;
+    await ref.read(storeProvider).write(StoreKeys.themeMode, mode.name);
+  }
+
+  static ThemeMode parse(String? value) =>
+      ThemeMode.values.firstWhere((m) => m.name == value, orElse: () => ThemeMode.system);
+}
 
 final dioProvider = Provider<Dio>((ref) {
   final messenger = ref.watch(messengerProvider);

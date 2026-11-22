@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/providers.dart';
 import '../widgets/server_settings.dart';
+import '../widgets/theme_picker.dart';
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -43,6 +44,10 @@ class SettingsScreen extends ConsumerWidget {
                   ),
                 ),
               const SizedBox(height: 24),
+              Text('Appearance', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 12),
+              const ThemeModeSelector(),
+              const SizedBox(height: 32),
               Text('Server', style: theme.textTheme.titleMedium),
               const SizedBox(height: 12),
               ServerSettingsForm(

@@ -39,9 +39,17 @@ The gateway already sends the CORS headers Flutter Web needs (`CORS_ORIGINS=*` b
 | My PDFs | Thumbnail, name, status badge (Processing / Ready / Failed), size, page count, reading progress bar. Pull to refresh; **polls every 3 s while any PDF is processing**; refreshes when the app returns to the foreground; delete with confirmation |
 | Upload | Picks a PDF (≤ 50 MB, checked before sending), **streams** it with a progress bar, cancel, retry |
 | Viewer | Downloads with progress, then opens **at the saved page**, fetching the latest position in case another device moved it. Saves the page **1.2 s after you stop turning pages** and again when you leave |
-| Settings | Account, server address, log out |
+| Settings | Account, **appearance (System / Light / Dark)**, server address, log out |
 
 Every screen handles **loading, error (with "Try again"), empty and data**.
+
+**Dark mode.** The app follows the device's light or dark setting by
+default. Users can override it in **Settings → Appearance**, or with the
+icon at the top right of the login and register screens. The choice is saved
+on the device and applied from the first frame (no flash of the wrong theme).
+Both themes are generated from one seed color, so every screen gets correct
+contrast without per-screen dark-mode code. The viewer's background follows
+the theme; PDF pages keep their own colors.
 
 ### Error handling (dio interceptor, [api_client.dart](lib/src/core/api_client.dart))
 | Response | What the user sees |
@@ -81,7 +89,7 @@ Packages: `dio`, `flutter_riverpod` (the only state solution), `flutter_secure_s
 ## Quality
 ```bash
 flutter analyze                       # 0 issues
-flutter test --exclude-tags live      # 25 tests: widget tests for login + list, HTTP error paths, interceptor
+flutter test --exclude-tags live      # 29 tests: widget tests for login + list, HTTP error paths, interceptor, theme
 flutter test test/live                # 8 tests against the running backend (skipped if it isn't up)
 ```
 | Test file | Covers |
@@ -90,6 +98,7 @@ flutter test test/live                # 8 tests against the running backend (ski
 | `pdf_list_screen_test.dart` | loading, empty, data (badges, page info, thumbnails), error + retry, polling while processing, pull-to-refresh, delete |
 | `http_errors_ui_test.dart` | real dio + interceptor → screen: 429 snackbar with seconds, 503 + recovery, 401 → login, offline |
 | `api_client_test.dart` | bearer header, 401 / 429 / 503 hooks, no token on `/auth/*` |
+| `theme_mode_test.dart` | follows the system by default; choosing Dark on login applies and saves it; a saved choice applies on start; Settings switches it |
 | `live/backend_contract_test.dart` | register, login, streamed upload with progress, worker → ready, thumbnail, byte-identical download, progress sync, 401, 429 |
 
 Also checked by hand: the release Web build driven in headless Chrome through
