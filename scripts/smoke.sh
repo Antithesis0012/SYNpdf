@@ -4,7 +4,7 @@
 #   docker compose up --build -d --wait
 #   ./scripts/smoke.sh                      # default http://localhost:8080
 #   BASE_URL=http://host:8080 ./scripts/smoke.sh
-#   FAILOVER=1 ./scripts/smoke.sh           # also stops/starts pdf-service and the workers (needs docker)
+#   FAILOVER=1 ./scripts/smoke.sh           # also kills/stops replicas: workers, LB failover, circuit breaker (needs docker)
 #
 # Needs bash + curl (+ cmp). Exits non-zero if any check fails.
 set -uo pipefail
@@ -184,11 +184,18 @@ echo "  auth-service, requests per replica:"; sort "$TMP/servedby" | uniq -c | s
 check "15 logins spread 5/5/5 over 3 auth-service replicas" bash -c "[ \"\$(sort '$TMP/servedby' | uniq -c | awk '{print \$1}' | tr '\n' ' ')\" = '5 5 5 ' ]"
 sleep 1.5
 : > "$TMP/servedby"
-for _ in $(seq 1 12); do
+for _ in $(seq 1 10); do
   curl -s -o /dev/null -D - "$BASE_URL/pdfs" "${AUTH[@]}" | grep -i '^x-served-by:' | cut -d' ' -f2 | tr -d '\r' >> "$TMP/servedby"
 done
-echo "  pdf-service, requests per replica:"; sort "$TMP/servedby" | uniq -c | sed 's/^/    /'
-check "12 list requests reached all 3 pdf-service replicas" [ "$(sort -u "$TMP/servedby" | wc -l)" -eq 3 ]
+echo "  pdf-service (sticky), one user, 10 requests: $(sort "$TMP/servedby" | uniq -c | tr -s ' ' | tr '\n' ' ')"
+check "sticky: all requests of one user go to the same pdf-service replica" [ "$(sort -u "$TMP/servedby" | wc -l)" -eq 1 ]
+: > "$TMP/servedby"
+for i in $(seq 1 9); do
+  T=$(register "lb$i-$EMAIL")
+  curl -s -o /dev/null -D - "$BASE_URL/pdfs" -H "authorization: Bearer $T" | grep -i '^x-served-by:' | cut -d' ' -f2 | tr -d '\r' >> "$TMP/servedby"
+done
+echo "  pdf-service (sticky), 9 different users: $(sort "$TMP/servedby" | uniq -c | tr -s ' ' | tr '\n' ' ')"
+check "sticky: different users are spread over several replicas" [ "$(sort -u "$TMP/servedby" | wc -l)" -ge 2 ]
 
 section "Rate limiting (token bucket)"
 sleep 2.5  # full bucket again for this user
@@ -197,16 +204,25 @@ N200=$(grep -c '^200$' "$TMP/codes"); N429=$(grep -c '^429$' "$TMP/codes")
 echo "  60 parallel requests from one user: $N200 x 200, $N429 x 429"
 check "burst beyond capacity is rejected with 429" [ "$N429" -gt 0 ]
 check "about one bucket's worth (20 + refill) got through" bash -c "[ $N200 -ge 18 ] && [ $N200 -le 35 ]"
-STATUS=$(curl -s -o "$TMP/body" -D "$TMP/headers" -w '%{http_code}' "$BASE_URL/pdfs" "${AUTH[@]}")
-if [ "$STATUS" = 429 ]; then
-  check "429 carries Retry-After ($(header retry-after)s) and X-RateLimit-Remaining: 0" \
-    bash -c "[ -n '$(header retry-after)' ] && [ '$(header x-ratelimit-remaining)' = 0 ]"
-fi
+for _ in $(seq 1 40); do  # keep the bucket empty until we catch a 429 to inspect
+  STATUS=$(curl -s -o "$TMP/body" -D "$TMP/headers" -w '%{http_code}' "$BASE_URL/pdfs" "${AUTH[@]}")
+  [ "$STATUS" = 429 ] && break
+done
+check "429 carries Retry-After ($(header retry-after)s) and X-RateLimit-Remaining: 0" \
+  bash -c "[ $STATUS = 429 ] && [ -n '$(header retry-after)' ] && [ '$(header x-ratelimit-remaining)' = 0 ]"
 req GET /pdfs "${OTHER[@]}"
 check "a different user is not affected by the first user's flood (got $STATUS)" [ "$STATUS" = 200 ]
 sleep 1.5
 req GET /pdfs "${AUTH[@]}"
 check "after waiting, the user is allowed again (got $STATUS)" [ "$STATUS" = 200 ]
+
+section "Metrics"
+req GET /metrics
+check "gateway /metrics counts requests and 429s" bash -c "grep -q '\"service\":\"gateway\"' '$TMP/body' && grep -q '\"ratelimit_rejected\":[1-9]' '$TMP/body'"
+check "gateway /metrics shows latency percentiles and breaker state" bash -c "grep -q '\"p95\"' '$TMP/body' && grep -q '\"breaker\":{\"state\":\"CLOSED\"' '$TMP/body'"
+req GET /metrics/all
+check "/metrics/all scrapes 3 auth + 3 pdf + 2 worker replicas" bash -c "[ \$(grep -o '\"service\":\"auth-service\"' '$TMP/body' | wc -l) = 3 ] && [ \$(grep -o '\"service\":\"pdf-service\"' '$TMP/body' | wc -l) = 3 ] && [ \$(grep -o '\"service\":\"worker\"' '$TMP/body' | wc -l) = 2 ]"
+check "pdf-service metrics include the LRU hit rate and queue length" bash -c "grep -q '\"hitRate\"' '$TMP/body' && grep -q '\"consumersActive\"' '$TMP/body'"
 
 section "Tracing"
 sleep 1
@@ -233,15 +249,41 @@ if [ "${FAILOVER:-0}" = 1 ]; then
   docker compose start worker >/dev/null 2>&1
   check "after restarting the workers, the queued PDF is processed" wait_status "$QUEUED_ID" ready 60
 
-  section "Failover: pdf-service stopped"
-  docker compose stop pdf-service >/dev/null 2>&1
+  section "Failover: one pdf-service replica killed (load balancer + retries)"
+  sleep 2
   req GET /pdfs "${AUTH[@]}"
-  check "with all pdf-service replicas stopped, /pdfs returns 502 (got $STATUS)" bash -c "[ $STATUS = 502 ] && grep -q UPSTREAM_UNAVAILABLE '$TMP/body'"
+  VICTIM="$(header x-served-by | cut -d@ -f2)"
+  echo "  killing the replica that serves this user: $VICTIM"
+  docker kill "$VICTIM" >/dev/null 2>&1
+  : > "$TMP/codes"
+  for _ in $(seq 1 10); do req GET /pdfs "${AUTH[@]}"; echo "$STATUS $(header x-served-by)" >> "$TMP/codes"; done
+  check "all 10 requests still succeed after the kill (retried on a healthy replica)" [ "$(grep -c '^200 ' "$TMP/codes")" = 10 ]
+  check "none of them was served by the killed replica" bash -c "! grep -q '$VICTIM' '$TMP/codes'"
+  # The killed container shows as down (2/3) until Docker drops it from DNS,
+  # after which the pool simply lists the 2 remaining replicas (2/2).
+  for _ in $(seq 1 10); do req GET /health; grep -q '"pdf-service":{"status":"[a-z]*","instancesUp":2' "$TMP/body" && break; sleep 1; done
+  check "/health shows only 2 pdf-service replicas up" bash -c "grep -q '\"pdf-service\":{\"status\":\"[a-z]*\",\"instancesUp\":2' '$TMP/body'"
+  docker start "$VICTIM" >/dev/null 2>&1
+  for _ in $(seq 1 40); do req GET /health; [ "$STATUS" = 200 ] && break; sleep 1; done
+  check "the restarted replica rejoins (/health 200 again)" [ "$STATUS" = 200 ]
+
+  section "Failover: whole pdf-service stopped (circuit breaker)"
+  docker compose stop pdf-service >/dev/null 2>&1
+  : > "$TMP/codes"
+  for _ in $(seq 1 6); do req GET /pdfs "${AUTH[@]}"; echo "$STATUS" >> "$TMP/codes"; done
+  check "requests fail with 503 while pdf-service is down: $(sort "$TMP/codes" | uniq -c | tr -s ' ' | tr '\n' ' ')" bash -c "! grep -qv '^503$' '$TMP/codes'"
   req GET /health
-  check "/health returns 503 and shows pdf-service down" bash -c "[ $STATUS = 503 ] && grep -q '\"pdf-service\":{\"status\":\"down\"' '$TMP/body'"
+  check "/health shows the pdf-service circuit OPEN" bash -c "grep -q '\"pdf-service\":{\"state\":\"OPEN\"' '$TMP/body'"
+  T0=$(date +%s%N)
+  req GET /pdfs "${AUTH[@]}"
+  MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+  check "open circuit fails fast: 503 SERVICE_UNAVAILABLE in ${MS}ms with Retry-After $(header retry-after)s" \
+    bash -c "[ $STATUS = 503 ] && grep -q SERVICE_UNAVAILABLE '$TMP/body' && [ -n '$(header retry-after)' ] && [ $MS -lt 100 ]"
   docker compose start pdf-service >/dev/null 2>&1
-  for _ in $(seq 1 60); do req GET /health; [ "$STATUS" = 200 ] && break; sleep 1; done
-  check "after restarting pdf-service, /health is back to 200" [ "$STATUS" = 200 ]
+  for _ in $(seq 1 60); do req GET /pdfs "${AUTH[@]}"; [ "$STATUS" = 200 ] && break; sleep 1; done
+  check "after restarting pdf-service, requests succeed again (half-open trial passed)" [ "$STATUS" = 200 ]
+  req GET /health
+  check "the circuit is CLOSED again" bash -c "grep -q '\"pdf-service\":{\"state\":\"CLOSED\"' '$TMP/body'"
 fi
 
 printf '\n'

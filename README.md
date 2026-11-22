@@ -6,9 +6,10 @@ behind an API gateway, with a hand-written rate limiter, load balancer, LRU
 cache and circuit breaker, an async worker queue on Redis Streams, and a
 Flutter client.
 
-> **Current status: Phase 2.** Gateway, auth, the real pdf-service (GridFS,
-> two-level cache), the worker queue and MongoDB migrations are done and
-> verified with `docker compose`. See [Roadmap](#roadmap).
+> **Current status: backend complete (Phases 1–3).** Gateway, auth, pdf-service,
+> worker queue, migrations, circuit breaker, load balancer, metrics and k6 load
+> tests are done and verified with `docker compose`. Next: the Flutter app.
+> See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -16,8 +17,8 @@ Flutter client.
 flowchart LR
     app[Flutter app] -- HTTP + JWT --> gw[API Gateway :8080]
     gw -- token bucket --> redis[(redis<br/>cache · rate limits)]
-    gw -- round-robin --> auth[auth-service ×3]
-    gw -- round-robin --> pdf[pdf-service ×3<br/>in-memory LRU]
+    gw -- "breaker · round-robin" --> auth[auth-service ×3]
+    gw -- "breaker · sticky" --> pdf[pdf-service ×3<br/>in-memory LRU]
     auth --> mongo[(MongoDB + GridFS)]
     pdf --> mongo
     pdf -- L2 cache · pub/sub --> redis
@@ -30,10 +31,10 @@ Details, sequence diagrams and design trade-offs: **[docs/architecture.md](docs/
 
 | Service | Port | Replicas | Responsibility |
 |---|---|---|---|
-| [gateway](gateway/) | **8080 (only public port)** | 1 | Request IDs, JWT verification, token-bucket rate limiting, load balancing, routing, health |
+| [gateway](gateway/) | **8080 (only public port)** | 1 | Request IDs, JWT, token-bucket rate limiter, circuit breakers, health-checked load balancer, retries, health and metrics |
 | [auth-service](services/auth/) | 4001 (internal) | 3 | Register and login, bcrypt, JWT |
 | [pdf-service](services/pdf/) | 4002 (internal) | 3 | Upload to GridFS, list, Range streaming, thumbnails, progress, delete; LRU + Redis cache |
-| [worker](worker/) | none | 2 | Page count, page-1 thumbnail, text preview from the `pdf-jobs` stream |
+| [worker](worker/) | 4003 (internal: health and metrics only) | 2 | Page count, page-1 thumbnail, text preview from the `pdf-jobs` stream |
 | [migrate](db/) | none | one-off | Applies MongoDB schema and indexes, then exits |
 | mongo | 27017 (internal) | 1 | Data and GridFS files |
 | redis | 6379 (internal) | 1 | Rate-limit buckets, L2 cache, cache invalidation (`allkeys-lru`) |
@@ -53,9 +54,10 @@ docker compose up --build
 The API is at **http://localhost:8080**. Check it:
 
 ```bash
-curl -s localhost:8080/health          # every replica, MongoDB, both Redis instances, workers
-./scripts/smoke.sh                     # 59 end-to-end checks
-FAILOVER=1 ./scripts/smoke.sh          # + stops/starts the workers and pdf-service (66 checks)
+curl -s localhost:8080/health          # every replica, MongoDB, both Redis, workers, circuit breakers
+curl -s localhost:8080/metrics/all     # counters and latency of every replica
+./scripts/smoke.sh                     # 64 end-to-end checks
+FAILOVER=1 ./scripts/smoke.sh          # + kills/stops replicas: worker queue, LB failover, circuit breaker (77 checks)
 ```
 
 Stop with `docker compose down`. To also delete all users, PDFs and queued jobs,
@@ -96,12 +98,19 @@ docker compose logs --no-log-prefix | grep <X-Request-Id from a response>
 docker compose exec mongo mongosh synpdf --eval 'db.pdfs.find({}, {originalName:1, status:1, pageCount:1})'
 ```
 
+### Load tests (k6, runs in a container)
+```bash
+./loadtest/run.sh login-spike        # or: cache-hit, upload-burst, rate-limit-flood, lb-distribution, breaker-demo, all
+```
+See [loadtest/README.md](loadtest/README.md), the [report template](docs/load-test-report-template.md),
+and the [reference results](docs/load-test-reference-results.md) from a full run.
+
 ### Unit and integration tests
 Each service runs its own tests with Node's built-in test runner (Node 22+).
 
 | Suite | Tests | Covers |
 |---|---|---|
-| `gateway` | 31 | token bucket (pure + Lua in Redis), load balancer, proxy, auth, CORS, health |
+| `gateway` | 59 | **token bucket** (pure + Lua in Redis), **circuit breaker** (12), **load balancer** (strategies, health, rendezvous hashing), retries, proxy, auth, CORS, health, metrics |
 | `services/auth` | 8 | register/login, validation, timing-safe login, health |
 | `services/pdf` | 31 | **LRU cache** (15), Range parsing, upload/list/download/progress/delete against real MongoDB + Redis with two replicas |
 | `worker` | 18 | backoff, every job outcome, poppler tools, Redis Streams consumer (sharing, XAUTOCLAIM, delayed retry) |
@@ -133,10 +142,14 @@ Without those containers, the database-dependent tests are skipped rather than f
 | GET | `/pdfs/:id/thumbnail` | yes | PNG of page 1 (404 `THUMBNAIL_NOT_READY` while processing) |
 | PUT | `/pdfs/:id/progress` | yes | `{lastPage}`: reading position, synced across devices |
 | DELETE | `/pdfs/:id` | yes | → 204; removes file, thumbnail, metadata, job and cached copies |
-| GET | `/health` | no | every replica, MongoDB, both Redis instances, workers and backlog (circuit breakers in Phase 3) |
+| GET | `/health` | no | every replica, MongoDB, both Redis instances, workers and backlog, circuit breakers, load-balancer view |
+| GET | `/metrics` | no | gateway counters: requests, 429s, retries, breaker, per-replica load, latency p50/p95/p99 |
+| GET | `/metrics/all` | no | the same from every replica of every service, workers included |
 
 Errors always look like `{"error": {"code", "message", "requestId"}}`. Other users'
-PDFs return 404, so their existence is not revealed.
+PDFs return 404, so their existence is not revealed. When a service is down, the
+gateway answers **503 `SERVICE_UNAVAILABLE` with `Retry-After`** (circuit open or
+no healthy replica).
 
 ## Configuration
 
@@ -148,6 +161,9 @@ service's `.env.example`. The ones you're most likely to change:
 | `JWT_SECRET` | *(required)* | Signing key shared by gateway and auth-service |
 | `RATE_LIMIT_CAPACITY` | 20 | Token bucket size (max burst) per user/IP |
 | `RATE_LIMIT_REFILL_PER_SEC` | 10 | Sustained requests per second |
+| `LB_STRATEGY_AUTH` / `LB_STRATEGY_PDF` | round-robin / sticky | `round-robin`, `least-connections` or `sticky` |
+| `BREAKER_FAILURE_THRESHOLD` | 5 | Failures within `BREAKER_WINDOW_MS` (10 s) that open the circuit |
+| `BREAKER_COOLDOWN_MS` | 10000 | How long the circuit stays open before a trial request |
 | `CACHE_MAX_BYTES` | 100 MB | In-memory LRU size per pdf-service replica |
 | `CACHE_MAX_ITEM_BYTES` | 20 MB | Larger PDFs are streamed instead of cached |
 | `CORS_ORIGINS` | `*` | Allowed browser origins (Flutter Web) |
@@ -161,8 +177,8 @@ services/pdf/     pdf-service
 worker/           PDF processing worker
 db/               migrate-mongo migrations (schema + indexes)
 flutter_app/      Flutter client (Phase 4)
-loadtest/         k6 scripts (Phase 3)
-docs/             architecture and report templates
+loadtest/         k6 scenarios and run.sh
+docs/             architecture, load-test report template and reference results
 scripts/          smoke test, sample PDF generator and fixtures
 ```
 
@@ -170,7 +186,7 @@ scripts/          smoke test, sample PDF generator and fixtures
 
 - [x] **Phase 1**: gateway (request ID, JWT, Redis token bucket, round-robin load balancing, health, CORS), auth-service, Docker Compose, architecture docs
 - [x] **Phase 2**: migrate-mongo schemas, GridFS uploads and Range streaming, hand-written LRU cache with Redis L2 and cross-replica invalidation, worker ×2 on Redis Streams (retries, XAUTOCLAIM, sweeper), pdf-service ×3, request logs
-- [ ] **Phase 3**: circuit breaker, health-checked load balancer (least-connections, sticky), gateway retries with backoff, `/metrics`, k6 load tests and report
+- [x] **Phase 3**: circuit breaker, health-checked load balancer (round-robin, least-connections, sticky), gateway retries with backoff and jitter, `/metrics` everywhere, k6 load tests, report template and reference results
 - [ ] **Phase 4**: Flutter app (Android, iOS, Web, Desktop)
 
 ## Team responsibilities

@@ -22,8 +22,16 @@ services:
       REDIS_URL: redis://redis:6379
       AUTH_SERVICE_URL: http://auth-service:4001
       PDF_SERVICE_URL: http://pdf-service:4002
+      WORKER_URL: http://worker:4003
       RATE_LIMIT_CAPACITY: ${RATE_LIMIT_CAPACITY:-20}
       RATE_LIMIT_REFILL_PER_SEC: ${RATE_LIMIT_REFILL_PER_SEC:-10}
+      # Load balancing: round-robin | least-connections | sticky
+      LB_STRATEGY_AUTH: ${LB_STRATEGY_AUTH:-round-robin}
+      LB_STRATEGY_PDF: ${LB_STRATEGY_PDF:-sticky}
+      # Circuit breaker (per downstream service)
+      BREAKER_FAILURE_THRESHOLD: ${BREAKER_FAILURE_THRESHOLD:-5}
+      BREAKER_WINDOW_MS: ${BREAKER_WINDOW_MS:-10000}
+      BREAKER_COOLDOWN_MS: ${BREAKER_COOLDOWN_MS:-10000}
       CORS_ORIGINS: ${CORS_ORIGINS:-*}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
@@ -89,9 +97,10 @@ services:
   worker:
     build: ./worker
     # Two consumers in the same Redis Streams consumer group: each job goes to
-    # exactly one of them. (Healthcheck is defined in worker/Dockerfile.)
+    # exactly one of them. Port 4003 is internal: /health and /metrics only.
     deploy:
       replicas: 2
+    expose: ["4003"]
     environment:
       MONGO_URL: mongodb://mongo:27017
       MONGO_DB: synpdf
@@ -103,6 +112,9 @@ services:
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
       redis-queue: { condition: service_healthy }
+    healthcheck:
+      <<: *node-healthcheck
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4003/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
     # Give an in-progress job time to finish on `docker compose stop`.
     stop_grace_period: 15s
     restart: unless-stopped

@@ -4,9 +4,10 @@ SYNpdf is a cloud sync PDF viewer. Users log in, upload PDFs, read them on any
 device and continue from the page where they stopped. The backend is a set of
 small Node.js services behind a single API gateway.
 
-> **Status:** Phase 2. Gateway, auth-service, pdf-service (GridFS + LRU/Redis
-> cache), the worker queue and MongoDB migrations are implemented. Parts marked
-> *(Phase 3)* are designed here but not built yet.
+> **Status:** backend complete (Phases 1–3). Gateway with rate limiter, load
+> balancer, circuit breaker and retries; auth-service; pdf-service with GridFS
+> and a two-level cache; the worker queue; migrations; metrics; k6 load tests.
+> Measured results: [load-test-reference-results.md](load-test-reference-results.md).
 
 ## 1. Components
 
@@ -15,7 +16,7 @@ flowchart TB
     app["Flutter app<br/>(Android · iOS · Web · Desktop)"]
 
     subgraph public["Public: port 8080 only"]
-        gw["<b>API Gateway</b><br/>request ID · CORS · JWT verify<br/>token-bucket rate limiter<br/>round-robin load balancer<br/>circuit breaker (Phase 3) · /health"]
+        gw["<b>API Gateway</b><br/>request ID · CORS · JWT verify<br/>token-bucket rate limiter<br/>circuit breaker · retries<br/>load balancer (health-checked)<br/>/health · /metrics"]
     end
 
     subgraph internal["Internal Docker network"]
@@ -37,7 +38,7 @@ flowchart TB
     app -- "HTTP + JWT" --> gw
     gw -- "token bucket (Lua)" --> redis
     gw -- "round-robin" --> a1 & a2 & a3
-    gw -- "round-robin" --> p1 & p2 & p3
+    gw -- "sticky by user" --> p1 & p2 & p3
     a1 & a2 & a3 --> mongo
     p1 & p2 & p3 -- "metadata · GridFS" --> mongo
     p1 & p2 & p3 -- "L2 get/set · PUBLISH/SUBSCRIBE" --> redis
@@ -50,10 +51,10 @@ flowchart TB
 
 | Component | Responsibility |
 |---|---|
-| **gateway** | The only public entry point. Assigns `X-Request-Id`, verifies JWTs, rate limits, load balances across replicas, proxies to services, aggregates health. |
+| **gateway** | The only public entry point. Assigns `X-Request-Id`, verifies JWTs, rate limits, runs a circuit breaker per service, load balances across healthy replicas, retries idempotent requests, proxies, and aggregates health and metrics. |
 | **auth-service** ×3 | Register and login. bcrypt password hashing, JWT issuing (HS256, 1 day). Stateless. |
 | **pdf-service** ×3 | Upload (streamed into GridFS), list, metadata, file streaming with HTTP Range, thumbnail, reading progress, delete. Two-level cache. Enqueues processing jobs. Stateless apart from its cache. |
-| **worker** ×2 | Consumes `pdf-jobs` and produces the page count (`pdfinfo`), the page-1 thumbnail (`pdftoppm`) and a text preview (`pdftotext`). Retries with backoff, reclaims stuck jobs. |
+| **worker** ×2 | Consumes `pdf-jobs` and produces the page count (`pdfinfo`), the page-1 thumbnail (`pdftoppm`) and a text preview (`pdftotext`). Retries with backoff, reclaims stuck jobs. Internal port 4003 serves only `/health` and `/metrics`. |
 | **migrate** | One-off container: applies `migrate-mongo` migrations (validators + indexes), then exits. Every service that uses MongoDB waits for it. |
 | **MongoDB** | Users, PDF metadata, jobs and request logs. File bytes live in GridFS. |
 | **redis** | Cache Redis: token-bucket state, L2 cache, invalidation pub/sub. `allkeys-lru`: everything here may be evicted safely. |
@@ -79,9 +80,17 @@ flowchart LR
     rl -- empty --> e429[429 + Retry-After]
     rl -- ok --> route{route table}
     route -- "protected & no user" --> e401[401]
-    route -- ok --> lb[pick replica<br/>round-robin] --> proxy[stream to service]
+    route -- ok --> cb{"circuit breaker<br/>(per service)"}
+    cb -- OPEN --> e503[503 + Retry-After<br/>in ~2 ms]
+    cb -- "CLOSED / trial" --> lb["load balancer<br/>pick healthy replica"] --> proxy[stream to replica]
+    proxy -- "GET failed: conn error,<br/>timeout, 502/503/504" --> retry["backoff + jitter,<br/>another replica (≤2×)"] --> lb
+    proxy -- "response" --> out([client])
     route -- no match --> e404[404]
 ```
+
+The breaker records **one outcome per client request**, after retries. One
+dead replica that the retries route around therefore never opens the circuit;
+only the whole service failing does.
 
 The JWT is parsed **before** rate limiting but enforced **after** it. This way
 logged-in users are limited per user ID, which survives changing networks,
@@ -113,23 +122,74 @@ takes one token. An empty bucket gives **429** with `Retry-After`.
 
 `docker compose` runs `auth-service` and `pdf-service` with `deploy.replicas: 3`.
 Docker's embedded DNS returns one A record per replica for each service name.
-The gateway's `ServicePool`
+The gateway's hand-written `ServicePool`
 ([gateway/src/lb/servicePool.js](../gateway/src/lb/servicePool.js)):
 
-1. re-resolves the name every `LB_REFRESH_MS` (5 s), so it picks up scaling and restarts,
-2. picks the next replica **round-robin** for each request,
-3. keeps the last known list if DNS briefly fails.
+- **Discovery:** re-resolves the name every 5 s, so it picks up scaling and
+  restarts, and keeps the last known list if DNS briefly fails.
+- **Active health checks:** `GET /health` on every replica every 2 s. Two
+  failures in a row take a replica out of rotation; one success brings it
+  back.
+- **Passive health:** a connection error while proxying removes the replica
+  **immediately**, so a crash costs one request, not a check interval, and
+  that request is retried elsewhere.
+- **Strategies** (configured per service with `LB_STRATEGY_AUTH` and `LB_STRATEGY_PDF`):
+
+| Strategy | Picks | Used for |
+|---|---|---|
+| `round-robin` | next healthy replica in turn | **auth-service** (stateless, uniform CPU cost) |
+| `least-connections` | healthy replica with the fewest requests in flight | an option for mixed long and short requests |
+| `sticky` | the same replica for the same user, via **rendezvous hashing** (score each replica by `hash(userId \| replicaId)`, take the highest). Removing a replica moves only its own users. Anonymous requests use round-robin. | **pdf-service**, so each user's PDFs stay warm in one replica's LRU |
 
 Node's default behaviour is not enough here. Keep-alive sockets stick to
 whichever replica they first reached, so traffic would pile onto one replica.
 
-Every service response carries `X-Served-By: <service>@<container-id>`, and
-`/health` checks **each replica individually**: `3/3` is `up`, `2/3` is
-`degraded`, `0/3` is `down`.
+The hash is FNV-1a followed by the MurmurHash3 finalizer. Plain FNV-1a mixes
+the last characters of its input badly, and replica IPs differ only at the
+end: a unit test caught a 50/25/25 split, which the finalizer fixed (33/33/33).
 
-*Phase 3* adds per-replica health checks with automatic removal and rejoin,
-least-connections and sticky-by-user strategies, and per-replica counts in
-`/metrics`.
+Every response carries `X-Served-By: <service>@<container-id>`. `/health`
+checks each replica (`3/3` is up, `2/3` is degraded, `0/3` is down) and shows
+the balancer's own view. `/metrics` counts requests per replica.
+
+**Measured** ([reference results](load-test-reference-results.md)): killing a
+replica mid-run caused 0 errors in 10,037 requests. Under cache pressure,
+sticky routing gave a 99.8% hit rate against 50.8% for round-robin, and 66%
+more throughput.
+
+## 4a. Circuit breaker and retries
+
+One breaker per downstream service
+([gateway/src/resilience/circuitBreaker.js](../gateway/src/resilience/circuitBreaker.js)):
+
+```mermaid
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> OPEN: 5 failures within 10 s
+    OPEN --> HALF_OPEN: 10 s cooldown elapsed
+    HALF_OPEN --> CLOSED: trial request succeeds
+    HALF_OPEN --> OPEN: trial request fails
+    note right of OPEN: every request → 503 + Retry-After at once,\nthe service is not contacted
+```
+
+- **Failure** means a connection error, timeout, no healthy replica, or a 5xx
+  response.
+- The failure count uses a **sliding window** (timestamps older than 10 s are
+  dropped), so occasional errors spread over time never open the circuit.
+- **HALF_OPEN** lets exactly one trial request through; other requests are
+  still rejected until the trial's result is known.
+- State changes are logged (`breaker.state_change`), and the current state
+  and counters appear in `/health` and `/metrics`.
+- **Retries** apply only to `GET` and `HEAD`, which are idempotent; uploads
+  and other writes are never replayed. A retry happens on a connection error,
+  a timeout, or a 502/503/504, goes to **a different replica**, and waits
+  `50 ms · 2^(n-1)` with equal jitter. There are at most 2 retries.
+- All settings are configurable: `BREAKER_*`, `PROXY_MAX_RETRIES` and
+  `PROXY_RETRY_BASE_MS`.
+
+**Measured**: with pdf-service stopped under 20 req/s, the breaker opened
+about 1 s later and answered 599 requests in p50 **2.4 ms**. It closed again
+on the first successful trial after the restart.
 
 ## 5. Storage and caching (pdf-service)
 
@@ -309,13 +369,28 @@ sequenceDiagram
     P->>P: invalidate meta + list on every replica
 ```
 
-## 8. Health
+## 8. Health and metrics
 
 `GET /health` (not rate limited) checks Redis and **every replica** of every
 service in parallel, each with a `HEALTH_TIMEOUT_MS` timeout (1.5 s). MongoDB,
 redis-queue and worker status (active consumers, backlog) are reported by the
 services that can see them. It returns 200 only when
-everything is fully up and 503 otherwise, always with the full breakdown.
+everything is fully up and 503 otherwise, always with the full breakdown, plus
+`circuitBreakers` (state and counters per service) and `loadBalancer` (the
+balancer's view of each replica).
+
+**`GET /metrics`** (every service, JSON) reports request counts by status,
+latency p50/p95/p99 over the last ~4,000 requests, and service counters:
+- gateway: 429s, retries, breaker rejections, per-replica requests and
+  failures, breaker state
+- auth: logins and registrations
+- pdf: uploads, cache hits per layer, LRU stats (hit rate, bytes, evictions),
+  queue backlog
+- worker: jobs done, failed, retried and reclaimed, and processing time
+
+The gateway's **`GET /metrics/all`** scrapes every replica of every service,
+workers included (they expose an internal port 4003), into one document. The
+load tests save it before and after each run.
 `GET /health/live` is the gateway's own liveness check. Docker uses it, so a
 downstream outage doesn't make Docker restart the gateway.
 
@@ -339,15 +414,16 @@ Every service returns errors in one shape:
 | 416 | `RANGE_NOT_SATISFIABLE` |
 | 429 | `RATE_LIMITED` (+ `Retry-After`) |
 | 502 / 504 | `UPSTREAM_UNAVAILABLE` / `UPSTREAM_TIMEOUT` |
-| 503 | `RATE_LIMITER_UNAVAILABLE` (fail-closed mode), circuit open *(Phase 3)* |
+| 503 | `SERVICE_UNAVAILABLE` (circuit open, or no healthy replica; with `Retry-After`), `RATE_LIMITER_UNAVAILABLE` (fail-closed mode) |
 
 ## 10. Logging and tracing
 
 Every service writes one JSON line per event through pino, with `service`,
 `requestId` and `event`. The upload's `requestId` travels inside the job
 message, so worker logs carry it too. Events include `gateway.in/out`,
-`ratelimit.reject`, `db.write`, `queue.push`, `worker.start/done/retry/failed`,
-`queue.reclaim`, and `cache.hit/miss` (at debug level). Each pdf-service and
+`ratelimit.reject`, `breaker.reject`, `breaker.state_change`, `proxy.retry`,
+`lb.instance_up/down`, `cache.hit/miss`, `db.write`, `queue.push`,
+`worker.start/done/retry/failed` and `queue.reclaim`. Each pdf-service and
 auth-service request is also stored in `request_logs` (written in batches,
 deleted after 7 days). To follow a single request through every container:
 
@@ -364,8 +440,11 @@ docker compose logs --no-log-prefix | grep <requestId>
 | ACK after processing (at-least-once) | A crash never loses a job. | A job can run twice, so processing is idempotent. |
 | In-memory LRU per replica + Redis L2 | L1 is fastest and holds bytes; L2 lets a cold replica reuse another replica's work. | Each replica warms separately (visible as a MISS on the first hit per replica); invalidation needs pub/sub. |
 | Cache invalidation by pub/sub + TTL | Simple, fast, no coordination. | A replica that misses a message serves stale metadata for at most 30 s (L1 TTL). |
+| Sticky routing for pdf-service | Each replica caches only its own users' PDFs, which multiplies effective cache size by the replica count (measured 99.8% vs 50.8% hit rate under pressure). | Uneven load with few users; a replica's users all move when it dies (their caches start cold). |
+| Breaker after retries, not per attempt | The breaker sees real service failure, not one bad replica. | Up to 3 attempts before a failure counts; mitigated by short retry backoff. |
+| Retry only GET/HEAD | Never replays a write (no double uploads). | A failed upload must be retried by the client. |
 | Rate limiter fails open | A Redis blip shouldn't take the whole API down. | No rate limiting during a Redis outage. Configurable. |
 | Gateway verifies JWTs, services trust `X-User-Id` | One place for auth logic; services stay simple and never see tokens. | Relies on services being unreachable except through the gateway (enforced by compose: only 8080 is published). |
 | Streaming proxy on `node:http` | 50 MB uploads and Range downloads pass through in constant memory. | More code than a proxy library, but every line is readable and testable. |
-| bcryptjs instead of native bcrypt | Same algorithm and hash format, and no native build in Alpine images. | About 30% slower hashing; irrelevant at cost factor 10. |
+| Native `bcrypt` (was `bcryptjs` until the Phase 3 load test) | Hashes on libuv's thread pool: ~51 logins/s per replica vs ~10, and the event loop stays free for health checks. bcrypt 6 ships prebuilt Linux binaries, so the Alpine image needs no compiler. | The login-spike test showed that `bcryptjs`, which hashes on the event loop, made busy replicas fail health checks and cascade. Existing hashes are compatible. |
 | Register returns a token | One step less for the app: sign up and you're in. | None significant. |
