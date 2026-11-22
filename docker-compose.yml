@@ -30,6 +30,7 @@ services:
       redis: { condition: service_healthy }
       auth-service: { condition: service_healthy }
       pdf-service: { condition: service_healthy }
+      worker: { condition: service_healthy }
     healthcheck:
       <<: *node-healthcheck
       # Liveness only: the gateway stays "healthy" even if a downstream is down,
@@ -52,7 +53,7 @@ services:
       MONGO_DB: synpdf
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
-      mongo: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
     healthcheck:
       <<: *node-healthcheck
       test: ["CMD", "node", "-e", "fetch('http://localhost:4001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -60,18 +61,62 @@ services:
 
   pdf-service:
     build: ./services/pdf
-    # Phase 1 mock keeps data in memory, so it must stay a single replica.
-    # Phase 2 moves state to Mongo/GridFS and scales this to 3.
+    # 3 replicas behind one DNS name. State lives in MongoDB/GridFS and Redis,
+    # so any replica can serve any request. Each replica has its own in-memory
+    # LRU; invalidations are broadcast to all of them over Redis pub/sub.
     deploy:
-      replicas: 1
+      replicas: 3
     expose: ["4002"]
     environment:
       PORT: 4002
+      MONGO_URL: mongodb://mongo:27017
+      MONGO_DB: synpdf
+      REDIS_CACHE_URL: redis://redis:6379
+      REDIS_QUEUE_URL: redis://redis-queue:6379
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-104857600}
+      CACHE_MAX_ITEM_BYTES: ${CACHE_MAX_ITEM_BYTES:-20971520}
+      MAX_UPLOAD_BYTES: 52428800
       LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      redis-queue: { condition: service_healthy }
     healthcheck:
       <<: *node-healthcheck
       test: ["CMD", "node", "-e", "fetch('http://localhost:4002/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
     restart: unless-stopped
+
+  worker:
+    build: ./worker
+    # Two consumers in the same Redis Streams consumer group: each job goes to
+    # exactly one of them. (Healthcheck is defined in worker/Dockerfile.)
+    deploy:
+      replicas: 2
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+      MONGO_DB: synpdf
+      REDIS_QUEUE_URL: redis://redis-queue:6379
+      REDIS_CACHE_URL: redis://redis:6379
+      MAX_RETRIES: 3
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      redis-queue: { condition: service_healthy }
+    # Give an in-progress job time to finish on `docker compose stop`.
+    stop_grace_period: 15s
+    restart: unless-stopped
+
+  # One-off: applies MongoDB migrations (schemas + indexes), then exits.
+  # Every service that uses MongoDB waits for it to complete successfully.
+  migrate:
+    build: ./db
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+      MONGO_DB: synpdf
+    depends_on:
+      mongo: { condition: service_healthy }
+    restart: "no"
 
   mongo:
     image: mongo:7
@@ -89,10 +134,27 @@ services:
   redis:
     image: redis:7-alpine
     expose: ["6379"]
+    # Cache Redis: L2 cache, rate-limit buckets, invalidation pub/sub.
     # allkeys-lru: when memory is full Redis evicts least-recently-used keys,
-    # which is what we want for the L2 cache (Phase 2). See docs/architecture.md
-    # for the trade-off this has for the job stream.
+    # which is exactly right for a cache. Nothing here is precious.
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:7-alpine
+    expose: ["6379"]
+    # Queue Redis: the pdf-jobs stream. Kept separate from the cache so that
+    # cache memory pressure can never evict queued jobs:
+    #   noeviction  refuse writes when full instead of deleting data
+    #   appendonly  persist every write, so jobs survive a Redis restart
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-queue-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -102,3 +164,4 @@ services:
 
 volumes:
   mongo-data:
+  redis-queue-data:
