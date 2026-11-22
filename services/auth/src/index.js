@@ -4,6 +4,7 @@ const { loadConfig } = require('./config');
 const { createLogger } = require('./logger');
 const { createApp } = require('./app');
 const { mongoUserRepo } = require('./users');
+const { RequestLogWriter } = require('./requestLog');
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
@@ -24,16 +25,17 @@ async function main() {
   }
   const db = client.db(config.mongoDb);
   const users = mongoUserRepo(db);
-  await users.ensureIndexes();
+  const requestLog = new RequestLogWriter(db.collection('request_logs'), { service: 'auth-service', logger });
+  requestLog.start();
   logger.info({ event: 'mongo.ready', db: config.mongoDb }, 'connected to mongo');
 
   const checkDb = async () => (await db.command({ ping: 1 })).ok === 1;
-  const app = createApp({ config, logger, users, checkDb });
+  const app = createApp({ config, logger, users, checkDb, requestLog });
   const server = app.listen(config.port, () => logger.info({ event: 'startup', port: config.port }, 'auth-service listening'));
 
   const shutdown = (signal) => {
     logger.info({ event: 'shutdown', signal }, 'shutting down');
-    server.close(() => client.close().finally(() => process.exit(0)));
+    server.close(() => requestLog.stop().finally(() => client.close().finally(() => process.exit(0))));
     setTimeout(() => process.exit(1), 10000).unref();
   };
   process.on('SIGTERM', shutdown);

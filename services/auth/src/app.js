@@ -9,9 +9,9 @@ const { publicUser } = require('./users');
 
 /**
  * Build the auth-service app.
- * @param {{config, logger, users, checkDb: () => Promise<boolean>}} deps
+ * @param {{config, logger, users, checkDb: () => Promise<boolean>, requestLog?}} deps
  */
-function createApp({ config, logger, users, checkDb }) {
+function createApp({ config, logger, users, checkDb, requestLog }) {
   const app = express();
   app.disable('x-powered-by');
   // Which replica answered: in Docker the hostname is the container id. Used to
@@ -25,10 +25,13 @@ function createApp({ config, logger, users, checkDb }) {
     req.log = logger.child({ requestId: req.requestId });
     const start = process.hrtime.bigint();
     res.on('finish', () => {
+      const latencyMs = Math.round(Number(process.hrtime.bigint() - start) / 1e4) / 100;
       req.log.info({
-        event: 'http.request', method: req.method, path: req.originalUrl, status: res.statusCode,
-        latencyMs: Math.round(Number(process.hrtime.bigint() - start) / 1e4) / 100,
+        event: 'http.request', method: req.method, path: req.originalUrl, status: res.statusCode, latencyMs,
       }, 'request handled');
+      if (requestLog && req.path !== '/health') {
+        requestLog.add({ requestId: req.requestId, method: req.method, path: req.originalUrl, status: res.statusCode, latencyMs });
+      }
     });
     next();
   });
