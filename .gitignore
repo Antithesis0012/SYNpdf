@@ -1,6 +1,22 @@
 node_modules/
-.env
-*.log
 coverage/
+*.log
 loadtest/results/
+
+# Secrets: real env files never go in git; only the templates do
+.env
+.env.*
+!.env.example
+
+# Editors / IDEs (personal settings)
+.vscode/
+.idea/
+*.iml
+*.swp
+
+# Claude Code personal settings
+.claude/settings.local.json
+
+# OS clutter
 .DS_Store
+Thumbs.db
