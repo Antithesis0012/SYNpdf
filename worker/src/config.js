@@ -38,7 +38,8 @@ function loadConfig() {
       textPreviewChars: int('TEXT_PREVIEW_CHARS', 1000),
     },
     tmpDir: process.env.WORKER_TMP_DIR || os.tmpdir(),
-    heartbeatFile: process.env.HEARTBEAT_FILE || '/tmp/worker-heartbeat',
+    // Internal port for /health and /metrics.
+    port: int('PORT', 4003),
     logLevel: process.env.LOG_LEVEL || 'info',
   };
 }

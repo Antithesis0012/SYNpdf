@@ -6,6 +6,7 @@ const { receivePdfUpload } = require('./upload');
 const { parseRange } = require('./range');
 const { toRecord, toApi } = require('./store');
 const keys = require('./cache/keys');
+const { Metrics } = require('./metrics');
 
 /**
  * pdf-service HTTP API. Identity comes from X-User-Id, which only the gateway
@@ -26,6 +27,8 @@ function createApp({ config, logger, store, cache, queue, requestLog, checkDeps 
   app.disable('etag'); // we set our own ETags where they make sense
   // Which replica answered: in Docker the hostname is the container id.
   const servedBy = `pdf-service@${os.hostname()}`;
+  const metrics = new Metrics('pdf-service');
+  app.use(metrics.middleware());
 
   // Request context, access log, request_logs entry.
   app.use((req, res, next) => {
@@ -56,7 +59,8 @@ function createApp({ config, logger, store, cache, queue, requestLog, checkDeps 
     const rank = { db: 0, l2: 1, l1: 2 };
     if (!res.locals.cacheSource || rank[source] < rank[res.locals.cacheSource]) res.locals.cacheSource = source;
     res.setHeader('X-Cache', { l1: 'HIT-L1', l2: 'HIT-L2', db: 'MISS' }[res.locals.cacheSource]);
-    req.log.debug({ event: source === 'db' ? 'cache.miss' : 'cache.hit', key, layer: source }, 'cache lookup');
+    metrics.inc(source === 'db' ? 'cache_miss' : `cache_hit_${source}`);
+    req.log.info({ event: source === 'db' ? 'cache.miss' : 'cache.hit', key, layer: source }, 'cache lookup');
   };
 
   app.get('/health', async (_req, res) => {
@@ -65,6 +69,11 @@ function createApp({ config, logger, store, cache, queue, requestLog, checkDeps 
     // and without the queue, uploads wait in pending_enqueue for the sweeper.
     const up = deps.mongo === 'up';
     res.status(up ? 200 : 503).json({ status: up ? 'up' : 'down', ...deps, cache: cache.stats() });
+  });
+
+  app.get('/metrics', async (_req, res) => {
+    const queueInfo = await queue.info().catch((err) => ({ error: err.message }));
+    res.json(metrics.snapshot({ cache: cache.stats(), queue: queueInfo }));
   });
 
   app.use('/pdfs', (req, res, next) => {
@@ -119,14 +128,17 @@ function createApp({ config, logger, store, cache, queue, requestLog, checkDeps 
       throw err;
     }
     const pdfId = doc._id.toString();
+    metrics.inc('uploads');
     req.log.info({ event: 'db.write', collection: 'pdfs', op: 'insert', pdfId, size: file.size }, 'pdf stored');
 
     try {
       const streamId = await queue.enqueue({ pdfId, ownerId: req.userId, requestId: req.requestId });
       await store.markJobQueued(doc._id, streamId);
+      metrics.inc('jobs_enqueued');
       req.log.info({ event: 'queue.push', pdfId, streamId }, 'job queued');
     } catch (err) {
       // The PDF is safely stored; the worker's sweeper will enqueue it later.
+      metrics.inc('jobs_enqueue_failed');
       req.log.warn({ event: 'queue.push_failed', pdfId, err: err.message }, 'queue unavailable, job left for the sweeper');
     }
 

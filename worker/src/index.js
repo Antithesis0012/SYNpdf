@@ -1,5 +1,5 @@
 'use strict';
-const fs = require('node:fs');
+const http = require('node:http');
 const { MongoClient } = require('mongodb');
 const Redis = require('ioredis');
 const { loadConfig } = require('./config');
@@ -9,6 +9,7 @@ const { createPdfTools } = require('./pdfTools');
 const { processJob } = require('./processor');
 const { StreamConsumer } = require('./consumer');
 const keys = require('./cacheKeys');
+const { Metrics } = require('./metrics');
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel).child({ consumer: config.queue.consumer });
@@ -69,25 +70,45 @@ async function main() {
     }
   };
 
+  const metrics = new Metrics('worker');
   const consumer = new StreamConsumer({
-    blocking: redisBlocking, redis: redisQueue, queue: config.queue,
-    handle: (msg) => processJob(msg, deps), sweep, logger,
+    blocking: redisBlocking, redis: redisQueue, queue: config.queue, sweep, logger,
+    handle: async (msg) => {
+      const started = Date.now();
+      const outcome = await processJob(msg, deps);
+      metrics.inc(`jobs_${outcome.action}`);
+      if (outcome.action === 'done') metrics.latency.add(Date.now() - started);
+      // Time from upload (XADD) to finished: includes waiting in the queue.
+      if (msg.enqueuedAt && outcome.action !== 'retry') metrics.inc('queue_wait_ms_total', started - Number(msg.enqueuedAt));
+      return outcome;
+    },
   });
 
-  // Docker healthcheck reads this file's mtime. It is only touched while the
-  // main loop is making progress, so a hung worker turns unhealthy.
+  // Small internal HTTP server (not routed by the gateway):
+  //   /health   200 while the consume loop is making progress (Docker healthcheck)
+  //   /metrics  job counters and processing latency (scraped by gateway /metrics/all)
   const maxStallMs = config.queue.blockMs + 3 * config.tools.timeoutMs + 30000;
-  const heartbeat = setInterval(() => {
-    if (Date.now() - consumer.lastLoopAt < maxStallMs) {
-      fs.writeFile(config.heartbeatFile, String(Date.now()), () => {});
+  const server = http.createServer((req, res) => {
+    const send = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === '/health') {
+      const stalledMs = Date.now() - consumer.lastLoopAt;
+      const ok = stalledMs < maxStallMs;
+      return send(ok ? 200 : 503, { status: ok ? 'up' : 'stalled', consumer: config.queue.consumer, busy: consumer.busy });
     }
-  }, 5000);
-  heartbeat.unref();
-  fs.writeFileSync(config.heartbeatFile, String(Date.now()));
+    if (req.url === '/metrics') {
+      // latencyMs here = processing time per successful job (download + poppler + save).
+      return send(200, metrics.snapshot({ consumer: config.queue.consumer, busy: consumer.busy, queueStats: consumer.stats }));
+    }
+    return send(404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
+  });
+  server.listen(config.port, () => logger.info({ event: 'startup', port: config.port }, 'worker health/metrics listening'));
 
   const shutdown = async (signal) => {
     logger.info({ event: 'shutdown', signal, stats: consumer.stats }, 'shutting down after current job');
-    clearInterval(heartbeat);
+    server.close();
     await consumer.stop();
     redisQueue.disconnect(); redisCache.disconnect();
     await mongo.close().catch(() => {});
