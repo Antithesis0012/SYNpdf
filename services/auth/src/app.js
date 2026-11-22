@@ -1,11 +1,12 @@
 'use strict';
 const express = require('express');
 const os = require('node:os');
-const bcrypt = require('bcryptjs');
+const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const { HttpError, sendError } = require('./errors');
 const { validateRegister, validateLogin } = require('./validation');
 const { publicUser } = require('./users');
+const { Metrics } = require('./metrics');
 
 /**
  * Build the auth-service app.
@@ -36,6 +37,10 @@ function createApp({ config, logger, users, checkDb, requestLog }) {
     next();
   });
 
+  const metrics = new Metrics('auth-service');
+  app.use(metrics.middleware());
+  app.get('/metrics', (_req, res) => res.json(metrics.snapshot()));
+
   app.use(express.json({ limit: '10kb' }));
 
   const signToken = (user) => jwt.sign(
@@ -52,6 +57,7 @@ function createApp({ config, logger, users, checkDb, requestLog }) {
     const { email, password, name } = validateRegister(req.body);
     const passwordHash = await bcrypt.hash(password, config.bcryptRounds);
     const user = await users.create({ email, passwordHash, name });
+    metrics.inc('registrations');
     req.log.info({ event: 'db.write', collection: 'users', op: 'insert', userId: user._id.toString() }, 'user registered');
     res.status(201).json({ token: signToken(user), user: publicUser(user) });
   });
@@ -61,9 +67,11 @@ function createApp({ config, logger, users, checkDb, requestLog }) {
     const user = await users.findByEmail(email);
     const ok = await bcrypt.compare(password, user ? user.passwordHash : dummyHash);
     if (!user || !ok) {
+      metrics.inc('logins_failed');
       req.log.info({ event: 'auth.login_failed' }, 'login failed');
       throw new HttpError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
     }
+    metrics.inc('logins_ok');
     req.log.info({ event: 'auth.login', userId: user._id.toString() }, 'login ok');
     res.json({ token: signToken(user), user: publicUser(user) });
   });
