@@ -13,7 +13,7 @@ route table → **load balancer** (pick a replica) → streaming proxy.
 | `src/lb/servicePool.js` | Finds all replicas via Docker DNS and rotates between them (round-robin) |
 | `src/proxy.js` | Streams requests and responses with `node:http`, sets trusted `X-User-Id` |
 | `src/middleware/*` | request ID, access log, CORS, JWT, rate limit |
-| `src/health.js` | `/health`: every replica, Redis and Mongo, with timeouts |
+| `src/health.js` | `/health`: every replica and Redis, plus MongoDB, redis-queue and workers as reported by the services, with timeouts |
 
 Responses carry `X-Request-Id`, `X-RateLimit-Limit` and `X-RateLimit-Remaining`,
 plus `Retry-After` on 429. Services add `X-Served-By`.

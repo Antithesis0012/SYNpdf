@@ -21,6 +21,7 @@ function corsMiddleware(origins) {
       'Content-Length',
       'Content-Disposition',
       'X-Served-By',
+      'X-Cache',
     ],
     maxAge: 600,
   });

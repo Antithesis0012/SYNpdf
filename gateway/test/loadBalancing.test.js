@@ -18,7 +18,9 @@ function replica(name) {
     req.resume();
     req.on('end', () => {
       res.writeHead(200, { 'content-type': 'application/json', 'x-served-by': name });
-      res.end(JSON.stringify(req.url === '/health' ? { status: 'up', mongo: 'up' } : { name }));
+      res.end(JSON.stringify(req.url === '/health'
+        ? { status: 'up', mongo: 'up', redisQueue: 'up', queue: { consumersActive: 1, length: 0, pending: 0 } }
+        : { name }));
     });
   });
 }

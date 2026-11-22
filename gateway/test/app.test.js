@@ -18,7 +18,9 @@ function echoService(name) {
   return http.createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ status: 'up', mongo: 'up' }));
+      return res.end(JSON.stringify({
+        status: 'up', mongo: 'up', redisQueue: 'up', queue: { consumersActive: 2, length: 0, pending: 0 },
+      }));
     }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -183,6 +185,8 @@ describe('gateway', () => {
     assert.equal(body.checks['pdf-service'].status, 'up');
     assert.equal(body.checks.redis.status, 'up');
     assert.equal(body.checks.mongo.status, 'up');
+    assert.equal(body.checks['redis-queue'].status, 'up');
+    assert.deepEqual(body.checks.worker, { status: 'up', active: 2, backlog: 0, pending: 0 });
   });
 
   test('returns 502 and degraded health when a service is down', async () => {

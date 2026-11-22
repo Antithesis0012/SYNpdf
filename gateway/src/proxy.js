@@ -74,6 +74,9 @@ function forward(req, res, { serviceName, baseUrl, timeoutMs }) {
     });
 
     upstream.on('error', (err) => {
+      // Response already fully delivered (e.g. a service answered an error
+      // before reading the whole upload): nothing more to do.
+      if (res.writableFinished) return;
       if (res.headersSent) {
         // Failure mid-stream: the status line has already gone out, so the
         // only honest signal left is to cut the connection.

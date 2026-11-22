@@ -66,11 +66,23 @@ function healthHandler({ pools, redis, timeoutMs }) {
     names.forEach((n, i) => { checks[n] = summarise(perService[i]); });
     checks.redis = redisStatus;
 
-    // Mongo: up if any instance that talks to it says so.
-    const mongoReports = perService.flat().map((s) => s.details?.mongo).filter(Boolean);
-    checks.mongo = mongoReports.length
-      ? { status: mongoReports.includes('up') ? 'up' : 'down' }
-      : { status: 'unknown', error: 'no service reported mongo status' };
+    // Dependencies only the services can see (the gateway has no connection
+    // to them) are taken from the services' own /health reports.
+    const reports = perService.flat().map((s) => s.details).filter(Boolean);
+    const reported = (field) => {
+      const values = reports.map((d) => d[field]).filter(Boolean);
+      if (!values.length) return { status: 'unknown', error: 'no service reported it' };
+      return { status: values.includes('up') ? 'up' : 'down' };
+    };
+    checks.mongo = reported('mongo');
+    checks['redis-queue'] = reported('redisQueue');
+
+    // Workers have no HTTP port; pdf-service reports their liveness from the
+    // consumer group (XINFO CONSUMERS) together with the queue backlog.
+    const queue = reports.map((d) => d.queue).find((q) => q && typeof q.consumersActive === 'number');
+    checks.worker = queue
+      ? { status: queue.consumersActive > 0 ? 'up' : 'down', active: queue.consumersActive, backlog: queue.length, pending: queue.pending }
+      : { status: 'unknown', error: 'queue status not reported' };
 
     const allUp = Object.values(checks).every((c) => c.status === 'up');
     res.status(allUp ? 200 : 503).json({
