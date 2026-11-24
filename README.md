@@ -1,8 +1,8 @@
 # SYNpdf: Cloud Sync PDF Viewer
 
 Upload your PDFs once, read them on any device, and continue where you left off.
-A university group project on **distributed backend systems**: microservices
-behind an API gateway, with a hand-written rate limiter, load balancer, LRU
+A project on **distributed backend systems**: microservices
+behind an API gateway, with a rate limiter, load balancer, LRU
 cache and circuit breaker, an async worker queue on Redis Streams, and a
 Flutter client.
 
@@ -196,12 +196,3 @@ scripts/          smoke test, sample PDF generator and fixtures
 - [x] **Phase 3**: circuit breaker, health-checked load balancer (round-robin, least-connections, sticky), gateway retries with backoff and jitter, `/metrics` everywhere, k6 load tests, report template and reference results
 - [x] **Phase 4**: Flutter app: login/register, library with thumbnails and live status, streamed upload, viewer that resumes and syncs the reading position, 401/429/503 handling; verified on Web
 
-## Team responsibilities
-
-| Member | Responsibilities |
-|---|---|
-| *name* | *e.g. gateway, rate limiter, load balancer* |
-| *name* | *e.g. auth-service, MongoDB schema* |
-| *name* | *e.g. pdf-service, LRU cache* |
-| *name* | *e.g. worker and queue* |
-| *name* | *e.g. Flutter app, load tests and report* |
