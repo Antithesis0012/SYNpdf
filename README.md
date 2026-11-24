@@ -45,12 +45,16 @@ Details, sequence diagrams and design trade-offs: **[docs/architecture.md](docs/
 Requirements: **Docker with the Compose plugin**. Nothing else; Node, MongoDB,
 Redis and poppler all run in containers.
 
-```bash
+```bash 
 cp .env.example .env                                                  # once
 sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env    # set a real secret
 docker compose up --build
 ```
-
+```powershell
+Copy-Item .env.example .env
+$secret = python -c "import secrets; print(secrets.token_hex(32))"
+(Get-Content .env) -replace '^JWT_SECRET=.*', "JWT_SECRET=$secret" | Set-Content .env
+```
 The API is at **http://localhost:8080**. Check it:
 
 ```bash
