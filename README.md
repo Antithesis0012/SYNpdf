@@ -50,6 +50,7 @@ cp .env.example .env                                                  # once
 sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$(openssl rand -hex 32)/" .env    # set a real secret
 docker compose up --build
 ```
+windows user use commands below
 ```powershell
 Copy-Item .env.example .env
 $secret = python -c "import secrets; print(secrets.token_hex(32))"
@@ -109,7 +110,7 @@ flutter run -d chrome                     # talks to http://localhost:8080
 ```
 Release build, other platforms, server address and tests: **[flutter_app/README.md](flutter_app/README.md)**.
 
-### Load tests (k6, runs in a container)
+### Load tests (k6, runs in a container), use git bash for windows 
 ```bash
 ./loadtest/run.sh login-spike        # or: cache-hit, upload-burst, rate-limit-flood, lb-distribution, breaker-demo, all
 ```
