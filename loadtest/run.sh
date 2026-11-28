@@ -64,14 +64,19 @@ trap restore EXIT
 run_k6() {
   local name="$1"
   curl -s localhost:8080/metrics/all > "$RESULTS/$name-metrics-before.json"
-  docker run --rm -i --network "$NETWORK" --user "$(id -u):$(id -g)" \
-    -v "$ROOT":/work -w /work/loadtest \
-    -e BASE_URL=http://gateway:8080 -e RUN_ID="$(date +%s)" \
-    -e PEAK -e USERS -e VUS -e DURATION -e UPLOADS -e RATE -e KILL -e MONITOR -e LB_STRATEGY_PDF -e PDF -e CACHE_MAX_BYTES \
-    "$K6_IMAGE" run --quiet "$name.js" || log "k6 reported failed thresholds (see above); continuing"
+ 
+docker compose run --rm --no-deps \
+  -e RUN_ID="$(date +%s)" \
+  -e PEAK -e USERS -e VUS -e DURATION -e UPLOADS \
+  -e RATE -e KILL -e MONITOR -e LB_STRATEGY_PDF \
+  -e PDF -e CACHE_MAX_BYTES \
+  loadtest run --quiet "$name.js" || log "k6 reported failed thresholds (see above); continuing"
   sleep 1
   curl -s localhost:8080/metrics/all > "$RESULTS/$name-metrics-after.json"
-  docker run --rm -v "$ROOT":/work node:22-alpine node /work/loadtest/lib/server-delta.js "$name"
+  
+docker compose run --rm --no-deps \
+  --entrypoint node \
+  loadtest lib/server-delta.js "$name"
 }
 
 scenario() {

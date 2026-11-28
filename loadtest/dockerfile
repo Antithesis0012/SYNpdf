@@ -1,0 +1,16 @@
+
+FROM grafana/k6:2.4.0
+
+USER root
+
+RUN apk add --no-cache nodejs
+
+WORKDIR /work/loadtest
+
+# Copy load-test scripts and helper files
+COPY loadtest/ /work/loadtest/
+
+# Copy shared fixtures required by k6
+COPY scripts/ /work/scripts/
+
+ENTRYPOINT ["k6"]
